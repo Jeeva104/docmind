@@ -1,0 +1,14 @@
+.git
+.venv
+venv
+__pycache__
+*.pyc
+.env
+.env.*
+data/
+logs/
+verification/
+.pytest_cache
+tests/
+TASKS.md
+VERIFICATION.md

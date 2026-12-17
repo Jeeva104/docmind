@@ -1,0 +1,38 @@
+{
+  "page_errors": [],
+  "unexpected_console_errors": [
+    "Failed to load resource: the server responded with a status of 429 (Too Many Requests)",
+    "Failed to load resource: the server responded with a status of 429 (Too Many Requests)"
+  ],
+  "failed_requests": [],
+  "unexpected_http_errors": [
+    {
+      "url": "http://127.0.0.1:8000/chat/stream",
+      "status": 429
+    },
+    {
+      "url": "http://127.0.0.1:8000/agent/chat",
+      "status": 429
+    }
+  ],
+  "llm_blocked": false,
+  "desktop_overflow": {
+    "scrollWidth": 1280,
+    "innerWidth": 1280
+  },
+  "mobile_overflow": {
+    "scrollWidth": 390,
+    "innerWidth": 390
+  },
+  "rag_status": "FAIL",
+  "agent_status": "FAIL",
+  "rag_answer_preview": "Error: Rate limit exceeded (30 requests per 60s). Retry in 40s.",
+  "rag_sources_rendered": false,
+  "agent_answer_preview": "Error: Rate limit exceeded (30 requests per 60s). Retry in 40s.",
+  "agent_trace_rendered": false,
+  "screenshots": [
+    "verification/screenshots/desktop-rag.png",
+    "verification/screenshots/desktop-agent.png",
+    "verification/screenshots/mobile.png"
+  ]
+}
