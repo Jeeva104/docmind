@@ -209,6 +209,26 @@ python scripts/migrate_chroma.py
 
 ---
 
+## Tech Stack — What Is Used, Why & How
+
+| Component | Technology | Why It Is Used | How It Is Used |
+|---|---|---|---|
+| **API Framework** | `FastAPI` + `Uvicorn` | Async support, automatic OpenAPI docs (`/docs`), Pydantic integration, clean DI | App factory in `app/main.py` mounts routers (`/health`, `/auth`, `/documents`, `/chat`, `/agent/chat`, `/audit`), CORS, request-ID middleware, and error handlers |
+| **Config & Validation** | `Pydantic v2` + `pydantic-settings` | Type-safe runtime validation and fail-fast env loading | `Settings` in `app/core/config.py` loads `.env` and rejects missing/weak `GEMINI_API_KEY` or `JWT_SECRET` at startup |
+| **Authentication** | `PyJWT` (HS256) + `bcrypt` | Stateless signed tokens with tenant/role claims; salted password hashing | `AuthService` verifies passwords, issues expiring JWTs with `sub`, `tenant_id`, `role`, `jti`, and revokes `jti` on `/auth/logout` |
+| **Document Loaders** | `pypdf`, `python-docx`, UTF-8 text/MD | Reliable local extraction across common office formats | `app/services/loaders.py` extracts page-numbered text (PDF), headings/tables (DOCX), and markdown/text |
+| **Chunking** | Custom recursive splitter | Keeps semantic boundaries intact and preserves provenance | `app/services/chunking.py` splits into `800`-char chunks with `150`-char overlap, preserving `page`, `chunk_index`, and `section` |
+| **Embeddings** | `sentence-transformers` (`BAAI/bge-small-en-v1.5`) | Free, local, 384-dim embeddings with strong retrieval accuracy | `SentenceTransformerEmbeddingProvider` embeds chunks in batches inside `asyncio.to_thread` and prefixes queries for asymmetric search |
+| **Vector Store** | `ChromaDB` (persistent on disk) | Embedded persistence with native cosine search + metadata ACL filtering | `ChromaVectorStore` stores vectors in `data/chroma` and enforces `$and: [tenant_id, role_<role>]` inside `where` before `top_k` |
+| **LLM & Agent** | Google Gemini via `google-genai` (`gemini-3.5-flash-lite`) | Fast, low-cost generation with native structured function calling | `GeminiLLMProvider` powers grounded RAG, SSE token streaming, query rewriting, map-reduce summarization, and the multi-step tool loop (`AFC` disabled) |
+| **Tool Safety** | `ToolRegistry` + Python `ast` | Safe, extensible tool execution with timeouts and no `eval()` | `AgentService` passes a JWT-derived `ToolContext` to each tool; `calculator.py` parses arithmetic via an explicit AST whitelist |
+| **Audit Logging** | Append-only JSONL (`AuditService`) | Tamper-resistant compliance trail scoped per tenant | Records `username`, `tenant_id`, `role`, `timestamp`, `query`, `retrieved_doc_ids`, `retrieved_chunk_ids`, and `tool_calls` in `data/audit_log.jsonl`; readable only by tenant `admin` |
+| **Frontend** | Vanilla HTML/CSS/JS | Zero build step, served directly by FastAPI | `app/static/index.html` provides login/logout, tenant/role badges, role-tagged upload, RAG/Agent toggle, SSE streaming, citations, tool trace, and audit log viewer |
+| **Testing & Eval** | `pytest`, `httpx`, `Playwright` | Automated unit, integration, security-leakage, and real-browser verification | `tests/` (45 tests incl. 9 leakage tests), `scripts/eval_rag.py`, `scripts/verify_api.py`, `scripts/verify_ui.py`, `scripts/verify_docker.py` |
+| **Packaging** | `Docker` (`python:3.11-slim`, CPU PyTorch) | Reproducible, isolated deployment | Non-root `appuser`, layer-cached `requirements.txt`, `HEALTHCHECK`, and persistent `/app/data` volume |
+
+---
+
 ## Design Decisions & Tradeoffs
 
 | Decision | Choice | Rationale & Tradeoff |
@@ -226,6 +246,16 @@ python scripts/migrate_chroma.py
 ## Verification
 
 Full checklist is recorded in [VERIFICATION.md](VERIFICATION.md) with machine-readable artifacts in [verification/api_results.json](verification/api_results.json), [verification/ui_results.json](verification/ui_results.json), and [verification/docker_results.json](verification/docker_results.json).
+
+| Check | Command | Result |
+|---|---|---|
+| **Unit, Integration & Leakage Tests** | `python -m pytest -v` | **45 passed**, 1 upstream Chroma warning (`9/9` leakage tests in `tests/test_leakage.py`) |
+| **Retrieval Hit-Rate@3** | `python -u scripts/eval_rag.py` | **5/5 (100%)** (`0.709`, `0.649`, `0.625`, `0.734`, `0.828`) |
+| **Legacy Backup & Deny-by-Default** | `python scripts/migrate_chroma.py` | Backed up `data/`; **5/5** untagged legacy chunks confirmed inaccessible |
+| **Live Gemini API + Auth/RBAC** | `python scripts/verify_api.py` | **18/18 PASS** (`/health`, `/docs`, `401`/`403`, upload/dedupe, RAG, refusal, follow-up rewrite, SSE, multi-tool agent, summarizer, calculator abuse refusal, prompt-injection resistance, tenant-isolated audit log, delete, `429` rate limit) |
+| **Playwright UI (Desktop & Mobile)** | `python scripts/verify_ui.py` | **PASS** (login, tenant/role badges, streaming + expanded citations, 3-tool agent trace, 10-row audit modal, delete, logout, tampered-token `401` handling, 0 overflow on `1280x800` & `390x844`) |
+| **Secret Scan** | PowerShell `Select-String` | **0 matches** in `app/`, `scripts/`, `tests/`, `verification/` |
+| **Docker (Multi-Tenant Rebuild)** | `docker build` + `verify_docker.py` | **Pending/Blocked** — Docker Desktop daemon was stopped during the latest run (prior pre-auth Docker build/run & volume persistence passed) |
 
 ### Screenshots
 - Desktop RAG Mode (`1280x800`): [desktop-rag.png](verification/screenshots/desktop-rag.png)
