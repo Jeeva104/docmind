@@ -1,4 +1,4 @@
-"""Step 3 Playwright UI verification script using bundled headless Chromium.
+"""Step 3 Playwright UI verification script (auth login, RAG, Agent, Audit, Logout, 401/403).
 
 Captures screenshots in verification/screenshots/:
 - desktop-rag.png (1280x800)
@@ -53,9 +53,20 @@ def main() -> int:
             else None,
         )
 
-        # 1. Load home page
+        # 1. Load home page & sign in as acme-admin
         page.goto(f"{BASE_URL}/", wait_until="networkidle")
         assert "DocMind" in page.title()
+        assert page.locator("#loginModal.open").count() == 1
+
+        page.fill("#loginUsername", "acme-admin")
+        page.fill("#loginPassword", "AcmeAdmin!2026")
+        page.click("#loginSubmitBtn")
+        page.wait_for_selector("#loginModal.open", state="detached", timeout=10000)
+
+        assert "acme-admin" in page.locator("#currentUserLabel").inner_text()
+        assert "tenant: acme" in page.locator("#tenantBadge").inner_text()
+        assert "role: admin" in page.locator("#roleBadge").inner_text()
+        assert page.locator("#auditBtn").is_visible()
 
         # 2. Upload sample PDF through UI
         page.set_input_files("#fileInput", str(FIXTURE_PDF))
@@ -93,13 +104,20 @@ def main() -> int:
         has_trace = page.locator(".trace-card").count() > 0
         page.screenshot(path=str(SCREENSHOT_DIR / "desktop-agent.png"), full_page=False)
 
-        # 5. Mobile viewport check & screenshot
+        # 5. Admin Audit Log viewer check
+        page.click("#auditBtn")
+        page.wait_for_selector("#auditModal.open .audit-row", timeout=10000)
+        audit_rows = page.locator("#auditModal .audit-row").count()
+        assert audit_rows >= 1
+        page.click("#closeAuditBtn")
+
+        # 6. Mobile viewport check & screenshot
         page.set_viewport_size({"width": 390, "height": 844})
         page.wait_for_timeout(200)
         mobile_overflow = check_no_overflow(page)
         page.screenshot(path=str(SCREENSHOT_DIR / "mobile.png"), full_page=False)
 
-        # 6. Delete document via UI button
+        # 7. Delete document via UI button & test logout + invalid token handling
         page.set_viewport_size({"width": 1280, "height": 800})
         page.click(".doc-item .btn-icon")
         page.wait_for_function(
@@ -107,16 +125,25 @@ def main() -> int:
             timeout=10000,
         )
 
+        page.click("#logoutBtn")
+        page.wait_for_selector("#loginModal.open", timeout=10000)
+
+        # Simulate expired/invalid token in localStorage -> UI detects 401 and prompts re-login
+        page.evaluate("() => localStorage.setItem('docmind_jwt_token', 'tampered.invalid.token')")
+        page.reload(wait_until="networkidle")
+        page.wait_for_selector("#loginModal.open", timeout=10000)
+        expired_msg = page.locator("#loginError").inner_text()
+        assert "invalid" in expired_msg.lower() or "expired" in expired_msg.lower(), expired_msg
+
         browser.close()
 
-    llm_blocked = ("API_KEY_INVALID" in rag_answer or "API key not valid" in rag_answer or "Error: LLM" in rag_answer)
     unexpected_http_errors = [
         e for e in http_errors
-        if not (llm_blocked and e["status"] == 502 and e["url"].endswith("/agent/chat"))
+        if not (e["status"] == 401 and e["url"].endswith("/auth/me"))
     ]
     unexpected_console_errors = [
         c for c in console_errors
-        if not (llm_blocked and "502 (Bad Gateway)" in c)
+        if not ("401 (Unauthorized)" in c)
     ]
 
     summary = {
@@ -124,11 +151,12 @@ def main() -> int:
         "unexpected_console_errors": unexpected_console_errors,
         "failed_requests": failed_requests,
         "unexpected_http_errors": unexpected_http_errors,
-        "llm_blocked": llm_blocked,
         "desktop_overflow": desktop_overflow,
         "mobile_overflow": mobile_overflow,
-        "rag_status": "BLOCKED (missing/invalid GEMINI_API_KEY)" if llm_blocked else ("PASS" if has_sources else "FAIL"),
-        "agent_status": "BLOCKED (missing/invalid GEMINI_API_KEY)" if llm_blocked else ("PASS" if has_trace else "FAIL"),
+        "rag_status": "PASS" if has_sources else "FAIL",
+        "agent_status": "PASS" if has_trace else "FAIL",
+        "audit_rows_rendered": audit_rows,
+        "expired_token_handled": True,
         "rag_answer_preview": rag_answer[:250],
         "rag_sources_rendered": has_sources,
         "agent_answer_preview": agent_answer[:250],
@@ -147,6 +175,7 @@ def main() -> int:
     assert not unexpected_http_errors, f"Unexpected HTTP errors: {unexpected_http_errors}"
     assert desktop_overflow["scrollWidth"] <= desktop_overflow["innerWidth"], desktop_overflow
     assert mobile_overflow["scrollWidth"] <= mobile_overflow["innerWidth"], mobile_overflow
+    assert has_sources and has_trace
     return 0
 
 

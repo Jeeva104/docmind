@@ -59,8 +59,32 @@ class Settings(BaseSettings):
     rate_limit_requests: int = Field(default=30, ge=1, le=10000)
     rate_limit_window_seconds: int = Field(default=60, ge=1, le=3600)
 
+    # Authentication (JWT)
+    jwt_secret: str = Field(
+        ...,
+        description="HMAC signing secret for JWT tokens. Must be provided via JWT_SECRET.",
+    )
+    jwt_algorithm: str = "HS256"
+    jwt_expire_minutes: int = Field(default=60, ge=1, le=10080)
+
     # Prompts directory
     prompts_dir: Path = Path(__file__).resolve().parent.parent / "prompts"
+
+    @field_validator("jwt_secret")
+    @classmethod
+    def validate_jwt_secret(cls, v: str) -> str:
+        """Fail fast if JWT_SECRET is missing, placeholder, or too short."""
+        cleaned = v.strip()
+        if (
+            not cleaned
+            or cleaned in {"change_me_to_a_long_random_secret", "REPLACE_ME"}
+            or len(cleaned) < 16
+        ):
+            raise ValueError(
+                "JWT_SECRET is missing, placeholder, or shorter than 16 characters. "
+                "Set a strong JWT_SECRET environment variable or add it to .env."
+            )
+        return cleaned
 
     @field_validator("gemini_api_key")
     @classmethod

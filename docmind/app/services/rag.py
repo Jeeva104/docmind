@@ -1,4 +1,4 @@
-"""RAG pipeline: query rewrite -> embed -> retrieve -> threshold -> prompt -> generate/stream -> cite."""
+"""Permission-aware RAG pipeline: rewrite -> embed -> native tenant/role retrieve -> prompt -> generate/stream -> cite."""
 
 from collections.abc import AsyncIterator
 import json
@@ -7,7 +7,9 @@ import uuid
 
 from app.core.config import Settings
 from app.prompts import load_prompt
+from app.schemas.auth import AuthenticatedUser
 from app.schemas.chat import ChatResponse, SourceCitation
+from app.services.audit import AuditService
 from app.services.embeddings import EmbeddingProvider
 from app.services.llm import LLMMessage, LLMProvider
 from app.services.memory import ConversationTurn, SessionMemory
@@ -70,7 +72,7 @@ def chunks_to_citations(chunks: list[RetrievedChunk], max_snippet_chars: int = 2
 
 
 class RAGService:
-    """Handles conversational RAG retrieval, rewriting, grounded generation, and SSE streaming."""
+    """Handles tenant- and role-isolated conversational RAG retrieval, rewriting, generation, and SSE streaming."""
 
     def __init__(
         self,
@@ -79,12 +81,14 @@ class RAGService:
         vector_store: VectorStore,
         llm_provider: LLMProvider,
         memory: SessionMemory,
+        audit_service: AuditService | None = None,
     ) -> None:
         self._settings = settings
         self._embeddings = embedding_provider
         self._vector_store = vector_store
         self._llm = llm_provider
         self._memory = memory
+        self._audit = audit_service
 
     async def rewrite_query(self, question: str, history: list[ConversationTurn]) -> str:
         """Rewrite a follow-up question into a standalone search query when history exists."""
@@ -125,14 +129,18 @@ class RAGService:
     async def retrieve(
         self,
         query: str,
+        *,
+        user: AuthenticatedUser,
         doc_ids: list[str] | None = None,
         top_k: int | None = None,
     ) -> list[RetrievedChunk]:
-        """Embed query, search vector store, and filter by configured similarity threshold."""
+        """Embed query and retrieve chunks filtered inside VectorStore by verified tenant_id and role."""
         k = top_k or self._settings.rag_top_k
         query_vector = await self._embeddings.aembed_query(query)
         raw_chunks = await self._vector_store.aquery(
             embedding=query_vector,
+            tenant_id=user.tenant_id,
+            role=user.role,
             top_k=k,
             doc_ids=doc_ids,
         )
@@ -155,23 +163,48 @@ class RAGService:
         messages.append(LLMMessage(role="user", content=user_prompt))
         return system_prompt, messages
 
+    def _record_audit(
+        self,
+        *,
+        event_type: str,
+        user: AuthenticatedUser,
+        question: str,
+        chunks: list[RetrievedChunk],
+        status: str = "success",
+    ) -> None:
+        if self._audit is None:
+            return
+        self._audit.record(
+            event_type=event_type,  # type: ignore[arg-type]
+            username=user.username,
+            tenant_id=user.tenant_id,
+            role=user.role,
+            query=question,
+            retrieved_doc_ids=[str(c.metadata.get("doc_id", "")) for c in chunks if c.metadata.get("doc_id")],
+            retrieved_chunk_ids=[c.chunk_id for c in chunks],
+            status=status,  # type: ignore[arg-type]
+        )
+
     async def answer(
         self,
         question: str,
+        *,
+        user: AuthenticatedUser,
         doc_ids: list[str] | None = None,
         top_k: int | None = None,
         session_id: str | None = None,
     ) -> ChatResponse:
-        """Execute full RAG pipeline and persist turn to session memory."""
+        """Execute tenant+role-isolated RAG pipeline and persist turn to scoped session memory."""
         sid = session_id or str(uuid.uuid4())
-        history = self._memory.get_history(sid)
+        history = self._memory.get_history(sid, tenant_id=user.tenant_id, username=user.username)
 
         search_query = await self.rewrite_query(question, history)
-        chunks = await self.retrieve(search_query, doc_ids=doc_ids, top_k=top_k)
+        chunks = await self.retrieve(search_query, user=user, doc_ids=doc_ids, top_k=top_k)
 
         if not chunks:
-            self._memory.append(sid, "user", question)
-            self._memory.append(sid, "assistant", _NO_CONTEXT_MESSAGE)
+            self._memory.append(sid, "user", question, tenant_id=user.tenant_id, username=user.username)
+            self._memory.append(sid, "assistant", _NO_CONTEXT_MESSAGE, tenant_id=user.tenant_id, username=user.username)
+            self._record_audit(event_type="rag_chat", user=user, question=question, chunks=[])
             return ChatResponse(answer=_NO_CONTEXT_MESSAGE, sources=[], session_id=sid)
 
         system_prompt, messages = self._prepare_messages(question, chunks, history)
@@ -179,8 +212,9 @@ class RAGService:
         if not answer_text:
             answer_text = _NO_CONTEXT_MESSAGE
 
-        self._memory.append(sid, "user", question)
-        self._memory.append(sid, "assistant", answer_text)
+        self._memory.append(sid, "user", question, tenant_id=user.tenant_id, username=user.username)
+        self._memory.append(sid, "assistant", answer_text, tenant_id=user.tenant_id, username=user.username)
+        self._record_audit(event_type="rag_chat", user=user, question=question, chunks=chunks)
 
         return ChatResponse(
             answer=answer_text,
@@ -191,16 +225,18 @@ class RAGService:
     async def stream_answer(
         self,
         question: str,
+        *,
+        user: AuthenticatedUser,
         doc_ids: list[str] | None = None,
         top_k: int | None = None,
         session_id: str | None = None,
     ) -> AsyncIterator[str]:
         """Yield Server-Sent Events (SSE) for metadata/sources, tokens, and completion."""
         sid = session_id or str(uuid.uuid4())
-        history = self._memory.get_history(sid)
+        history = self._memory.get_history(sid, tenant_id=user.tenant_id, username=user.username)
 
         search_query = await self.rewrite_query(question, history)
-        chunks = await self.retrieve(search_query, doc_ids=doc_ids, top_k=top_k)
+        chunks = await self.retrieve(search_query, user=user, doc_ids=doc_ids, top_k=top_k)
         citations = chunks_to_citations(chunks)
 
         yield _sse_event(
@@ -213,8 +249,9 @@ class RAGService:
         )
 
         if not chunks:
-            self._memory.append(sid, "user", question)
-            self._memory.append(sid, "assistant", _NO_CONTEXT_MESSAGE)
+            self._memory.append(sid, "user", question, tenant_id=user.tenant_id, username=user.username)
+            self._memory.append(sid, "assistant", _NO_CONTEXT_MESSAGE, tenant_id=user.tenant_id, username=user.username)
+            self._record_audit(event_type="rag_stream", user=user, question=question, chunks=[])
             yield _sse_event("token", {"text": _NO_CONTEXT_MESSAGE})
             yield _sse_event("done", {"session_id": sid})
             return
@@ -227,12 +264,20 @@ class RAGService:
                 yield _sse_event("token", {"text": token})
         except Exception as exc:
             logger.exception("Streaming generation failed")
+            self._record_audit(
+                event_type="rag_stream",
+                user=user,
+                question=question,
+                chunks=chunks,
+                status="error",
+            )
             yield _sse_event("error", {"message": str(exc)})
             return
 
         full_answer = "".join(collected).strip() or _NO_CONTEXT_MESSAGE
-        self._memory.append(sid, "user", question)
-        self._memory.append(sid, "assistant", full_answer)
+        self._memory.append(sid, "user", question, tenant_id=user.tenant_id, username=user.username)
+        self._memory.append(sid, "assistant", full_answer, tenant_id=user.tenant_id, username=user.username)
+        self._record_audit(event_type="rag_stream", user=user, question=question, chunks=chunks)
         yield _sse_event("done", {"session_id": sid})
 
 

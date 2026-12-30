@@ -1,0 +1,90 @@
+{
+  "timestamp_utc": "2026-12-28T02:11:06.033285+00:00",
+  "image": "docmind",
+  "volume": "docmind_verify_data",
+  "container_1_health": {
+    "status": "ok",
+    "app": "DocMind",
+    "version": "1.0.0",
+    "environment": "development",
+    "llm_model": "gemini-3.5-flash-lite",
+    "embedding_model": "BAAI/bge-small-en-v1.5",
+    "documents_indexed": 0
+  },
+  "model_loaded_in_container": true,
+  "upload": {
+    "documents": [
+      {
+        "doc_id": "e7ec3f3a-a403-446d-b638-30683ce25d9b",
+        "filename": "sample_report.pdf",
+        "chunk_count": 3,
+        "status": "ingested",
+        "message": "Indexed 3 chunks across 3 page(s)."
+      }
+    ]
+  },
+  "chat_before_restart": {
+    "answer": "The total annual revenue is $2,450,000 [sample_report.pdf, p. 1].",
+    "sources": [
+      {
+        "doc_id": "e7ec3f3a-a403-446d-b638-30683ce25d9b",
+        "filename": "sample_report.pdf",
+        "page": 1,
+        "snippet": "DocMind FY2026 Enterprise Operations & Financial Report Prepared by: Finance & AI Platform Engineering Reporting Period: January 1, 2026 - December 31, 2026 1. Executive Financial Summary Total annual revenue: $2,450,000 across all enter...",
+        "score": 0.7508
+      },
+      {
+        "doc_id": "e7ec3f3a-a403-446d-b638-30683ce25d9b",
+        "filename": "sample_report.pdf",
+        "page": 2,
+        "snippet": "2. Retrieval & Platform Architecture The semantic retrieval pipeline uses BAAI/bge-small-en-v1.5 (384 dimensions). Documents are split recursively into 800-character chunks with 150-character overlap. Vector embeddings and chunk metadata...",
+        "score": 0.4963
+      },
+      {
+        "doc_id": "e7ec3f3a-a403-446d-b638-30683ce25d9b",
+        "filename": "sample_report.pdf",
+        "page": 3,
+        "snippet": "3. Known System Limitations Scanned image-only PDFs without an embedded text layer require external OCR preprocessing. Single-node ChromaDB persistence does not replicate across multiple availability zones. In-memory conversation history...",
+        "score": 0.4307
+      }
+    ],
+    "session_id": "f1147a34-38a0-4b53-8367-3d2dd10d3fbe"
+  },
+  "container_2_health": {
+    "status": "ok",
+    "app": "DocMind",
+    "version": "1.0.0",
+    "environment": "development",
+    "llm_model": "gemini-3.5-flash-lite",
+    "embedding_model": "BAAI/bge-small-en-v1.5",
+    "documents_indexed": 1
+  },
+  "chat_after_restart_persisted": {
+    "answer": "Based on the provided documents, the known system limitations are:\n\n* Scanned image-only PDFs without an embedded text layer require external OCR preprocessing [sample_report.pdf, p. 3].\n* Single-node ChromaDB persistence does not replicate across multiple availability zones [sample_report.pdf, p. 3].\n* In-memory conversation history and rate-limit counters reset upon server restart [sample_report.pdf, p. 3].\n* Dense-only vector search can underperform on exact legacy SKU identifiers [sample_report.pdf, p. 3].",
+    "sources": [
+      {
+        "doc_id": "e7ec3f3a-a403-446d-b638-30683ce25d9b",
+        "filename": "sample_report.pdf",
+        "page": 3,
+        "snippet": "3. Known System Limitations Scanned image-only PDFs without an embedded text layer require external OCR preprocessing. Single-node ChromaDB persistence does not replicate across multiple availability zones. In-memory conversation history...",
+        "score": 0.6265
+      },
+      {
+        "doc_id": "e7ec3f3a-a403-446d-b638-30683ce25d9b",
+        "filename": "sample_report.pdf",
+        "page": 2,
+        "snippet": "2. Retrieval & Platform Architecture The semantic retrieval pipeline uses BAAI/bge-small-en-v1.5 (384 dimensions). Documents are split recursively into 800-character chunks with 150-character overlap. Vector embeddings and chunk metadata...",
+        "score": 0.5406
+      },
+      {
+        "doc_id": "e7ec3f3a-a403-446d-b638-30683ce25d9b",
+        "filename": "sample_report.pdf",
+        "page": 1,
+        "snippet": "DocMind FY2026 Enterprise Operations & Financial Report Prepared by: Finance & AI Platform Engineering Reporting Period: January 1, 2026 - December 31, 2026 1. Executive Financial Summary Total annual revenue: $2,450,000 across all enter...",
+        "score": 0.498
+      }
+    ],
+    "session_id": "310e0f08-40ea-46d1-99af-16bea3d08675"
+  },
+  "persistence_verified": true
+}

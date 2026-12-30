@@ -1,6 +1,6 @@
-# DocMind — Document Q&A Chatbot with RAG & Tool-Calling Agent
+# DocMind — Multi-Tenant Document Q&A Chatbot with RAG & Tool-Calling Agent
 
-**DocMind** is a production-structured, portfolio-grade Document Q&A system built with **FastAPI**, **ChromaDB**, **Sentence-Transformers (`BAAI/bge-small-en-v1.5`)**, and **Google Gemini (`google-genai`)**. Users upload PDF, DOCX, TXT, or Markdown documents, query them with grounded inline citations (with SSE streaming and conversational memory), or delegate multi-step analytical workflows to a native tool-calling agent.
+**DocMind** is a production-structured, permission-aware multi-tenant Document Q&A system built with **FastAPI**, **ChromaDB**, **Sentence-Transformers (`BAAI/bge-small-en-v1.5`)**, **PyJWT + bcrypt**, and **Google Gemini (`google-genai`)**. Users sign in with a tenant- and role-scoped JWT, upload PDF/DOCX/TXT/MD documents, query them with grounded inline citations (with SSE streaming and isolated conversational memory), or delegate multi-step analytical workflows to a native tool-calling agent.
 
 ---
 
@@ -8,25 +8,28 @@
 
 ```mermaid
 flowchart LR
-    UI["Vanilla HTML/JS UI\n(static/index.html)"] --> API["FastAPI Layer\n(Request ID, Rate Limit, Error Schema)"]
-    API --> DOCS["/documents/*\nIngestionService"]
+    UI["Vanilla HTML/JS UI\n(Login, Tenant/Role, Audit Log)"] --> AUTH["JWT Middleware\n(HS256 + bcrypt + JTI Revocation)"]
+    AUTH --> API["FastAPI Layer\n(Request ID, Rate Limit, Error Schema)"]
+    API --> AUTHR["/auth/*\nAuthService"]
+    API --> DOCS["/documents/*\nIngestionService (RBAC)"]
     API --> CHAT["/chat & /chat/stream\nRAGService"]
     API --> AGENT["/agent/chat\nAgentService"]
+    API --> AUDIT["/audit/logs\nAuditService (Tenant Admin Only)"]
 
     DOCS --> LOAD["Loaders\n(PDF, DOCX, TXT, MD)"]
     LOAD --> CHUNK["Recursive Chunker\n(800 chars / 150 overlap)"]
     CHUNK --> EMB["EmbeddingProvider\n(BGE-small-en-v1.5)"]
-    EMB --> VS["VectorStore\n(ChromaDB on disk)"]
+    EMB --> VS["VectorStore\n(ChromaDB Native ACL where-filter)"]
     DOCS --> REG["DocumentRegistry\n(data/documents.json)"]
 
-    CHAT --> MEM["SessionMemory\n(In-memory turns)"]
+    CHAT --> MEM["SessionMemory\n(tenant + user + session)"]
     CHAT --> EMB
     CHAT --> VS
-    CHAT --> LLM["LLMProvider\n(Gemini 2.5 Flash)"]
+    CHAT --> LLM["LLMProvider\n(Gemini 3.5 Flash-Lite)"]
 
     AGENT --> MEM
     AGENT --> LLM
-    AGENT --> TOOLS["ToolRegistry"]
+    AGENT --> TOOLS["ToolRegistry (ToolContext from JWT)"]
     TOOLS --> T1["search_documents"]
     TOOLS --> T2["summarize_document"]
     TOOLS --> T3["calculator (AST)"]
@@ -39,24 +42,31 @@ flowchart LR
 
 ---
 
-## Features
+## Permission Model & Multi-Tenant Isolation
 
-- **Document Ingestion (`POST /documents/upload`, `GET /documents`, `DELETE /documents/{doc_id}`)**:
-  - Multi-file upload supporting `.pdf`, `.docx`, `.txt`, `.md` up to `20 MB` (configurable).
-  - SHA-256 content-hash deduplication prevents indexing duplicate files.
-  - Preserves `doc_id`, `filename`, `page`, `chunk_index`, and detected `section` metadata.
-  - Clean deletion removes the stored source file, registry metadata, and all Chroma vectors.
-- **Conversational RAG (`POST /chat`, `POST /chat/stream`)**:
-  - Multi-turn session memory with standalone query rewriting for follow-up questions.
-  - Cosine similarity search filterable by `doc_ids`, gated by `RAG_SCORE_THRESHOLD`.
-  - Prompt-injection hygiene: retrieved chunks are wrapped in `<retrieved_context>` delimiters and treated strictly as untrusted data.
-  - Grounded answers with inline citations and structured `sources` payload, plus Server-Sent Events (SSE) token streaming.
-- **Native Tool-Calling Agent (`POST /agent/chat`)**:
-  - Multi-step function-calling loop (up to `AGENT_MAX_ITERATIONS`, default `5`) returning a full execution trace (`tool`, `args`, `result_preview`, `latency_ms`, `success`).
-  - Registry-driven tools with Pydantic argument validation, per-call timeouts, and safe error dicts returned to the LLM.
-  - Includes a **safe AST-based `calculator`** (no `eval()`), `search_documents`, map-reduce `summarize_document`, `get_current_datetime` (IANA timezones), and `list_documents`.
-- **Single-Page UI (`GET /`)**:
-  - Dark-mode responsive interface with drag-and-drop upload, document filtering, RAG vs Agent mode toggle, live SSE token streaming, collapsible source citations, and visible agent tool traces.
+- **Authentication**: `POST /auth/login` verifies bcrypt-hashed passwords and issues an HS256 JWT containing `sub`, `tenant_id`, `role`, `jti`, `iat`, and `exp`. Signing secret is loaded from `JWT_SECRET` in `.env` (fails fast if missing or `< 16` chars). `POST /auth/logout` revokes the token's `jti`.
+- **Roles & RBAC**:
+  - `admin`: Upload, delete, query, run agent tools, and read tenant-scoped audit logs (`GET /audit/logs`).
+  - `manager`: Upload, delete (documents accessible to `manager`), query, and run agent tools within their tenant. Cannot read audit logs.
+  - `employee`: Read-only access to documents tagged for `employee` within their tenant. Cannot upload, delete, or read audit logs.
+- **Native Vector ACL Filtering**: Every chunk uploaded through `IngestionService` is tagged with `tenant_id`, `role_admin`, `role_manager`, `role_employee`, `allowed_roles`, `uploaded_by`, and `doc_id`. Retrieval applies `$and: [tenant_id == token.tenant_id, role_<token.role> == true]` **inside the ChromaDB `where` query before `top_k`**. No post-filtering is performed, and tenant/role claims are **never** accepted from request bodies, query params, prompts, or LLM tool arguments (`extra="forbid"`).
+- **Deny-by-Default**: Untagged legacy chunks (missing `tenant_id` or role flags) are inaccessible to all tenants and roles. Run `python scripts/migrate_chroma.py` to back up existing data and verify untagged chunk isolation.
+- **Scoped Dedupe, Memory, Tools & Audit**:
+  - Hash deduplication (`find_by_hash`) is scoped strictly to `tenant_id`.
+  - Conversation memory keys are `(tenant_id, username, session_id)` so guessing a `session_id` cannot leak another user's history.
+  - Agent tools receive a server-built `ToolContext` derived solely from the verified JWT.
+  - `AuditService` records `username`, `tenant_id`, `role`, `timestamp`, `query`, `retrieved_doc_ids`, `retrieved_chunk_ids`, and `tool_calls` to `data/audit_log.jsonl`. Only a tenant `admin` can read logs for their own `tenant_id`.
+
+### Seeded Demo Accounts
+
+| Tenant | Username | Password | Role |
+|---|---|---|---|
+| `acme` | `acme-admin` | `AcmeAdmin!2026` | `admin` |
+| `acme` | `acme-manager` | `AcmeManager!2026` | `manager` |
+| `acme` | `acme-employee` | `AcmeEmployee!2026` | `employee` |
+| `globex` | `globex-admin` | `GlobexAdmin!2026` | `admin` |
+| `globex` | `globex-manager` | `GlobexManager!2026` | `manager` |
+| `globex` | `globex-employee` | `GlobexEmployee!2026` | `employee` |
 
 ---
 
@@ -65,6 +75,7 @@ flowchart LR
 ### Prerequisites
 - Python 3.11+
 - A Google Gemini API key (`GEMINI_API_KEY`)
+- A strong `JWT_SECRET` (at least 16 characters; generate with `python -c "import secrets; print(secrets.token_urlsafe(48))"`)
 
 ### Windows (PowerShell)
 ```powershell
@@ -74,7 +85,7 @@ python -m venv .venv
 
 pip install -r requirements.txt
 Copy-Item .env.example .env
-# Edit .env and set GEMINI_API_KEY=your_actual_key
+# Edit .env and set GEMINI_API_KEY and JWT_SECRET
 
 python -m uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload
 ```
@@ -87,7 +98,7 @@ source .venv/bin/activate
 
 pip install -r requirements.txt
 cp .env.example .env
-# Edit .env and set GEMINI_API_KEY=your_actual_key
+# Edit .env and set GEMINI_API_KEY and JWT_SECRET
 
 uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload
 ```
@@ -96,20 +107,20 @@ uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload
 - Swagger / OpenAPI docs: `http://127.0.0.1:8000/docs`
 - Health check: `http://127.0.0.1:8000/health`
 
-*(Note: On first startup, `BAAI/bge-small-en-v1.5` (~133 MB) is downloaded once and cached locally by HuggingFace.)*
-
 ### Run with Docker
-
-**Linux / macOS:**
-```bash
-docker build -t docmind .
-docker run --rm -p 8001:8000 --env-file .env -v "$(pwd)/data:/app/data" docmind
-```
 
 **Windows (PowerShell):**
 ```powershell
+cd docmind
 docker build -t docmind .
 docker run --rm -p 8001:8000 --env-file .env -v "${PWD}\data:/app/data" docmind
+```
+
+**Linux / macOS:**
+```bash
+cd docmind
+docker build -t docmind .
+docker run --rm -p 8001:8000 --env-file .env -v "$(pwd)/data:/app/data" docmind
 ```
 
 ---
@@ -121,58 +132,79 @@ docker run --rm -p 8001:8000 --env-file .env -v "${PWD}\data:/app/data" docmind
 curl -s http://127.0.0.1:8000/health
 ```
 
-### 2. Upload Document(s)
+### 2. Login & Get JWT
+```bash
+TOKEN=$(curl -s -X POST http://127.0.0.1:8000/auth/login \
+  -H "Content-Type: application/json" \
+  -d '{"username":"acme-admin","password":"AcmeAdmin!2026"}' | python -c "import sys,json; print(json.load(sys.stdin)['access_token'])")
+```
+
+### 3. Current User & Logout
+```bash
+curl -s http://127.0.0.1:8000/auth/me -H "Authorization: Bearer $TOKEN"
+curl -s -X POST http://127.0.0.1:8000/auth/logout -H "Authorization: Bearer $TOKEN"
+```
+
+### 4. Upload Document(s) (`admin`/`manager` only)
 ```bash
 curl -s -X POST http://127.0.0.1:8000/documents/upload \
-  -F "files=@tests/fixtures/sample_report.pdf"
+  -H "Authorization: Bearer $TOKEN" \
+  -F "files=@tests/fixtures/sample_report.pdf" \
+  -F "allowed_roles=admin,manager,employee"
 ```
 
-### 3. List Documents
+### 5. List Accessible Documents
 ```bash
-curl -s http://127.0.0.1:8000/documents
+curl -s http://127.0.0.1:8000/documents \
+  -H "Authorization: Bearer $TOKEN"
 ```
 
-### 4. RAG Chat (JSON)
+### 6. RAG Chat (JSON & SSE Streaming)
 ```bash
 curl -s -X POST http://127.0.0.1:8000/chat \
+  -H "Authorization: Bearer $TOKEN" \
   -H "Content-Type: application/json" \
-  -d '{
-    "question": "What was the total annual revenue?",
-    "top_k": 5
-  }'
-```
+  -d '{"question":"What was the total annual revenue?","top_k":5}'
 
-### 5. RAG Chat (SSE Streaming)
-```bash
 curl -N -X POST http://127.0.0.1:8000/chat/stream \
+  -H "Authorization: Bearer $TOKEN" \
   -H "Content-Type: application/json" \
-  -d '{"question": "What are the known system limitations?"}'
+  -d '{"question":"What are the known system limitations?"}'
 ```
 
-### 6. Tool-Calling Agent
+### 7. Tool-Calling Agent
 ```bash
 curl -s -X POST http://127.0.0.1:8000/agent/chat \
+  -H "Authorization: Bearer $TOKEN" \
   -H "Content-Type: application/json" \
-  -d '{
-    "message": "What is 18% of the total mentioned in the report, and what is today'\''s date?"
-  }'
+  -d '{"message":"What is 18% of the total mentioned in the report, and what is today'\''s date?"}'
 ```
 
-### 7. Delete Document
+### 8. Audit Log (`admin` only, tenant-scoped)
 ```bash
-curl -s -X DELETE http://127.0.0.1:8000/documents/<doc_id>
+curl -s "http://127.0.0.1:8000/audit/logs?limit=20" \
+  -H "Authorization: Bearer $TOKEN"
+```
+
+### 9. Delete Document (`admin`/`manager` within tenant)
+```bash
+curl -s -X DELETE http://127.0.0.1:8000/documents/<doc_id> \
+  -H "Authorization: Bearer $TOKEN"
 ```
 
 ---
 
-## Testing & Retrieval Evaluation
+## Testing, Leakage Suite & Evaluation
 
 ```bash
-# Run unit + integration tests (LLM mocked, deterministic embeddings + real ChromaDB)
-python -m pytest -q
+# Run full unit, integration, and multi-tenant leakage test suite (45 tests)
+python -m pytest -v
 
 # Run retrieval hit-rate evaluation over 5 Q/A pairs (uses real BGE-small + ChromaDB)
 python scripts/eval_rag.py
+
+# Back up Chroma data and verify untagged legacy chunks are denied by default
+python scripts/migrate_chroma.py
 ```
 
 ---
@@ -181,24 +213,19 @@ python scripts/eval_rag.py
 
 | Decision | Choice | Rationale & Tradeoff |
 |---|---|---|
-| **Chunk Size & Overlap** | `800` chars / `150` overlap | Balances semantic precision (~150–200 tokens, fitting well within `bge-small`'s 512-token window) against preserving surrounding context across sentence boundaries. Larger chunks dilute cosine similarity; smaller chunks fragment multi-sentence facts. |
-| **Embedding Model** | `BAAI/bge-small-en-v1.5` | 384-dimensional local model with strong MTEB retrieval scores and fast CPU inference via threadpool offloading (`asyncio.to_thread`), avoiding external embedding API costs/latency. |
-| **Vector Store** | Persistent `ChromaDB` | Zero-infrastructure embedded persistence with native metadata filtering (`doc_id`) and cosine space support. Abstracted behind `VectorStore` ABC so migrating to Qdrant, pgvector, or FAISS requires changing only one module. |
-| **Native Function Calling** | Gemini `FunctionDeclaration` (`AFC` disabled) | Uses Gemini's native structured tool-calling protocol rather than brittle regex/ReAct text parsing, preserves raw `Content` (including thinking signatures across turns), and delegates execution to a Pydantic-validated `ToolRegistry`. |
-| **Prompt Management** | Versioned `.md` files (`app/prompts/*.v1.md`) | Separates prompt engineering from Python control flow and makes prompt iterations auditable in version control. |
-| **Calculator Safety** | Strict AST evaluator | Evaluates arithmetic via Python `ast.parse` with an explicit node/function whitelist and exponent caps—eliminating code injection risks associated with `eval()`. |
+| **Chunk Size & Overlap** | `800` chars / `150` overlap | Balances semantic precision (~150–200 tokens, inside `bge-small`'s 512-token window) against preserving surrounding context across sentence boundaries. |
+| **Embedding Model** | `BAAI/bge-small-en-v1.5` | 384-dimensional local model with strong MTEB retrieval scores and fast CPU inference via `asyncio.to_thread`, avoiding external embedding API costs. |
+| **Vector Store** | Persistent `ChromaDB` | Zero-infrastructure embedded persistence with native `$and` metadata filtering (`tenant_id` + `role_<role>`). Abstracted behind `VectorStore` ABC for swapping to Qdrant/pgvector/FAISS. |
+| **Permission Enforcement** | Pre-`top_k` native `where` filter | Enforcing tenant/role ACL inside ChromaDB prevents both cross-tenant leakage and top-k starvation (unlike post-filtering). |
+| **Native Function Calling** | Gemini `FunctionDeclaration` (`AFC` disabled) | Uses native structured tool calling while preserving raw `Content` (including thinking signatures) and enforcing `ToolContext` derived strictly from the JWT. |
+| **Prompt Management** | Versioned `.md` files (`app/prompts/*.v1.md`) | Separates prompt engineering from Python control flow and makes prompt iterations auditable. |
+| **Calculator Safety** | Strict AST evaluator | Whitelist-only `ast.parse` evaluator with exponent caps — no `eval()`. |
 
 ---
 
 ## Verification
 
-End-to-end verification checks were executed against the completed codebase (full results recorded in [VERIFICATION.md](VERIFICATION.md) and [verification/api_results.json](verification/api_results.json)):
-
-- **Automated Test Suite (`pytest -q`)**: **35 passed** covering chunking, AST calculator safety, tool registry validation/timeouts, config validation, prompt-injection delimiters, mocked-LLM RAG/Agent flows, rate limiting, and real persistent ChromaDB indexing/deletion.
-- **Retrieval Evaluation (`scripts/eval_rag.py`)**: **5/5 (100%) Hit-Rate@3** over a 3-page report using real `BAAI/bge-small-en-v1.5` and `ChromaVectorStore`.
-- **Live Server & API Endpoints (Live Gemini `gemini-3.5-flash-lite`)**: Verified `GET /health` (200), `GET /docs` (200 Swagger UI), `POST /documents/upload` (200, chunked & indexed `tests/fixtures/sample_report.pdf`), `GET /documents`, duplicate upload deduplication, grounded `POST /chat` with citations, out-of-scope refusal, follow-up query rewriting, `POST /chat/stream` SSE, `POST /agent/chat` multi-tool trace (`search_documents`, `calculator`, `get_current_datetime`, `summarize_document`), calculator abuse rejection, prompt-injection TXT resistance, `DELETE /documents/{doc_id}` vector removal, and HTTP `429` rate limiting.
-- **Headless Playwright UI (`scripts/verify_ui.py`)**: Verified desktop (`1280x800`) and mobile (`390x844`) layouts with zero JS page errors, zero failed network requests, zero horizontal overflow, PDF upload, live RAG streaming with expanded citations, live Agent multi-tool trace, and document deletion.
-- **Docker**: Live `docker build` / `docker run` check was **BLOCKED** because Docker is not installed on this host (`Dockerfile` was statically reviewed and hardened with a non-root `appuser` and `HEALTHCHECK`).
+Full checklist is recorded in [VERIFICATION.md](VERIFICATION.md) with machine-readable artifacts in [verification/api_results.json](verification/api_results.json), [verification/ui_results.json](verification/ui_results.json), and [verification/docker_results.json](verification/docker_results.json).
 
 ### Screenshots
 - Desktop RAG Mode (`1280x800`): [desktop-rag.png](verification/screenshots/desktop-rag.png)
@@ -207,18 +234,10 @@ End-to-end verification checks were executed against the completed codebase (ful
 
 ---
 
-## Limitations
+## Known Limitations
 
-- **Scanned PDFs**: `pypdf` extracts embedded text layers; image-only scanned PDFs require an upstream OCR step (e.g., Tesseract or Vision OCR).
-- **Single-Node State**: `InMemorySessionStore`, `InMemoryRateLimiter`, and `data/documents.json` are local to a single worker process and do not share state across horizontally scaled replicas.
-- **Dense-Only Retrieval**: Exact SKU codes, acronyms, or rare identifiers can underperform pure semantic similarity without lexical matching.
-
----
-
-## Future Improvements
-
-- **Hybrid Search**: Combine dense embeddings with BM25 / sparse retrieval (Reciprocal Rank Fusion) for exact keyword + semantic recall.
-- **Cross-Encoder Reranker**: Add a `bge-reranker-base` stage after initial top-20 recall to boost top-5 precision.
-- **Authentication & Multi-Tenancy**: Add JWT / API-key auth and per-tenant collection/metadata isolation.
-- **Distributed State**: Move session memory and rate limiting to Redis and document metadata to PostgreSQL.
-- **Automated Evaluation**: Integrate RAGAS / faithfulness & context-precision metrics into CI.
+- **Demo User Store & Revocation List**: Users are seeded in memory with bcrypt hashes, and revoked JWT `jti` entries reset on server restart (use PostgreSQL + Redis in production).
+- **Single-Node State**: `InMemorySessionStore`, `InMemoryRateLimiter`, `data/documents.json`, and `data/audit_log.jsonl` are local to a single worker process.
+- **Scanned PDFs**: `pypdf` extracts embedded text layers; image-only scanned PDFs require external OCR preprocessing.
+- **Dense-Only Retrieval**: Exact SKU codes, legacy identifiers, or rare acronyms would benefit from hybrid BM25 + dense search and a cross-encoder reranker.
+- **Default Wildcard CORS**: `CORS_ORIGINS` defaults to `["*"]` for local dev; restrict to explicit origins in production.

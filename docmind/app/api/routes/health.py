@@ -10,8 +10,7 @@ router = APIRouter(tags=["health"])
 
 @router.get("/health", response_model=HealthResponse, summary="Service health check")
 async def health_check(services: ServiceContainer = Depends(get_services)) -> HealthResponse:
-    """Return service status, active model names, and indexed document count."""
-    docs = await services.ingestion_service.list_documents()
+    """Return service status and active model names (no tenant data exposed)."""
     return HealthResponse(
         status="ok",
         app=services.settings.app_name,
@@ -19,5 +18,5 @@ async def health_check(services: ServiceContainer = Depends(get_services)) -> He
         environment=services.settings.environment,
         llm_model=services.settings.gemini_model,
         embedding_model=services.settings.embedding_model,
-        documents_indexed=len(docs),
+        documents_indexed=0,
     )

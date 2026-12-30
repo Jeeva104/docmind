@@ -1,4 +1,4 @@
-"""Multi-step tool-calling agent loop powered by native Gemini function calling."""
+"""Multi-step tool-calling agent loop powered by native Gemini function calling and JWT isolation."""
 
 import logging
 import uuid
@@ -6,15 +6,18 @@ import uuid
 from app.core.config import Settings
 from app.prompts import load_prompt
 from app.schemas.agent import AgentChatResponse, AgentStep
+from app.schemas.auth import AuthenticatedUser
+from app.services.audit import AuditService
 from app.services.llm import LLMMessage, LLMProvider, ToolCallResult
 from app.services.memory import SessionMemory
+from app.services.tools.base import ToolContext
 from app.services.tools.registry import ToolRegistry
 
 logger = logging.getLogger(__name__)
 
 
 class AgentService:
-    """Executes the iterative LLM <-> tool-execution loop up to max_iterations."""
+    """Executes the iterative LLM <-> tool-execution loop with verified tenant/role context."""
 
     def __init__(
         self,
@@ -22,19 +25,28 @@ class AgentService:
         llm_provider: LLMProvider,
         tool_registry: ToolRegistry,
         memory: SessionMemory,
+        audit_service: AuditService | None = None,
     ) -> None:
         self._settings = settings
         self._llm = llm_provider
         self._registry = tool_registry
         self._memory = memory
+        self._audit = audit_service
 
-    async def run(self, message: str, session_id: str | None = None) -> AgentChatResponse:
+    async def run(
+        self,
+        message: str,
+        *,
+        user: AuthenticatedUser,
+        session_id: str | None = None,
+    ) -> AgentChatResponse:
         """Run the tool-calling loop until final answer or iteration cap."""
         sid = session_id or str(uuid.uuid4())
-        history = self._memory.get_history(sid)
+        history = self._memory.get_history(sid, tenant_id=user.tenant_id, username=user.username)
 
         system_prompt = load_prompt(self._settings.prompts_dir, "agent_system.v1.md")
         declarations = self._registry.declarations()
+        tool_context = ToolContext(user=user)
 
         messages: list[LLMMessage] = [
             LLMMessage(role=turn.role, content=turn.content)
@@ -55,8 +67,9 @@ class AgentService:
 
             if not llm_response.tool_calls:
                 final_answer = llm_response.text or "I was unable to produce an answer."
-                self._memory.append(sid, "user", message)
-                self._memory.append(sid, "assistant", final_answer)
+                self._memory.append(sid, "user", message, tenant_id=user.tenant_id, username=user.username)
+                self._memory.append(sid, "assistant", final_answer, tenant_id=user.tenant_id, username=user.username)
+                self._record_audit(user=user, message=message, steps=steps, context=tool_context)
                 return AgentChatResponse(
                     answer=final_answer,
                     steps=steps,
@@ -75,7 +88,11 @@ class AgentService:
 
             tool_results: list[ToolCallResult] = []
             for call in llm_response.tool_calls:
-                exec_result = await self._registry.execute(call.name, call.args)
+                exec_result = await self._registry.execute(
+                    call.name,
+                    call.args,
+                    context=tool_context,
+                )
                 steps.append(
                     AgentStep(
                         tool=exec_result.tool_name,
@@ -95,7 +112,6 @@ class AgentService:
 
             messages.append(LLMMessage(role="tool", tool_results=tool_results))
 
-        # Reached iteration cap: ask model for a final synthesis without tools
         logger.warning("Agent reached max_iterations (%d) for session %s", max_iterations, sid)
         final_answer = await self._llm.generate(
             messages=messages
@@ -112,11 +128,41 @@ class AgentService:
         )
         final_answer = final_answer or "Reached maximum reasoning steps before completing."
 
-        self._memory.append(sid, "user", message)
-        self._memory.append(sid, "assistant", final_answer)
+        self._memory.append(sid, "user", message, tenant_id=user.tenant_id, username=user.username)
+        self._memory.append(sid, "assistant", final_answer, tenant_id=user.tenant_id, username=user.username)
+        self._record_audit(user=user, message=message, steps=steps, context=tool_context)
         return AgentChatResponse(
             answer=final_answer,
             steps=steps,
             iterations=max_iterations,
             session_id=sid,
+        )
+
+    def _record_audit(
+        self,
+        *,
+        user: AuthenticatedUser,
+        message: str,
+        steps: list[AgentStep],
+        context: ToolContext,
+    ) -> None:
+        if self._audit is None:
+            return
+        self._audit.record(
+            event_type="agent_chat",
+            username=user.username,
+            tenant_id=user.tenant_id,
+            role=user.role,
+            query=message,
+            retrieved_doc_ids=context.retrieved_doc_ids,
+            retrieved_chunk_ids=context.retrieved_chunk_ids,
+            tool_calls=[
+                {
+                    "tool": s.tool,
+                    "args": s.args,
+                    "success": s.success,
+                    "latency_ms": s.latency_ms,
+                }
+                for s in steps
+            ],
         )

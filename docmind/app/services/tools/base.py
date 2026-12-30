@@ -1,10 +1,21 @@
-"""Base class and schema definitions for agent tools."""
+"""Base class, execution context, and schema definitions for agent tools."""
 
 from abc import ABC, abstractmethod
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from pydantic import BaseModel
+
+from app.schemas.auth import AuthenticatedUser
+
+
+@dataclass(slots=True)
+class ToolContext:
+    """Server-side verified execution context derived strictly from the user's JWT."""
+
+    user: AuthenticatedUser
+    retrieved_doc_ids: list[str] = field(default_factory=list)
+    retrieved_chunk_ids: list[str] = field(default_factory=list)
 
 
 @dataclass(frozen=True, slots=True)
@@ -61,5 +72,9 @@ class BaseTool(ABC):
         )
 
     @abstractmethod
-    async def run(self, args: BaseModel) -> dict[str, Any]:
-        """Execute the tool with Pydantic-validated arguments."""
+    async def run(
+        self,
+        args: BaseModel,
+        context: ToolContext | None = None,
+    ) -> dict[str, Any]:
+        """Execute the tool with Pydantic-validated arguments and verified server context."""

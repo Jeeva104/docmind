@@ -37,6 +37,16 @@ class DocumentNotFoundError(DocMindError):
     code = "document_not_found"
 
 
+class UnauthorizedError(DocMindError):
+    status_code = status.HTTP_401_UNAUTHORIZED
+    code = "unauthorized"
+
+
+class ForbiddenError(DocMindError):
+    status_code = status.HTTP_403_FORBIDDEN
+    code = "forbidden"
+
+
 class RateLimitExceededError(DocMindError):
     status_code = status.HTTP_429_TOO_MANY_REQUESTS
     code = "rate_limit_exceeded"

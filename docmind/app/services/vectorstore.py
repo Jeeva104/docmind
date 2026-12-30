@@ -1,10 +1,12 @@
-"""Vector store interface and persistent ChromaDB implementation."""
+"""Vector store interface and persistent ChromaDB implementation with native tenant/role filtering."""
 
 from abc import ABC, abstractmethod
 import asyncio
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+
+from app.schemas.auth import VALID_ROLES
 
 
 @dataclass(slots=True)
@@ -27,8 +29,15 @@ class RetrievedChunk:
     metadata: dict[str, Any] = field(default_factory=dict)
 
 
+def _validate_scope(tenant_id: str, role: str | None = None) -> None:
+    if not tenant_id or not tenant_id.strip():
+        raise ValueError("tenant_id is required for vector store access.")
+    if role is not None and role not in VALID_ROLES:
+        raise ValueError(f"Invalid role '{role}' for vector store access.")
+
+
 class VectorStore(ABC):
-    """Abstract interface for vector databases (Chroma, FAISS, Qdrant, etc.)."""
+    """Abstract interface for permission-aware vector databases (Chroma, FAISS, Qdrant, etc.)."""
 
     @abstractmethod
     def add(self, chunks: list[VectorChunk]) -> None:
@@ -38,18 +47,21 @@ class VectorStore(ABC):
     def query(
         self,
         embedding: list[float],
+        *,
+        tenant_id: str,
+        role: str,
         top_k: int = 5,
         doc_ids: list[str] | None = None,
     ) -> list[RetrievedChunk]:
-        """Return top_k chunks sorted by descending similarity score."""
+        """Return top_k chunks filtered natively by tenant_id and role."""
 
     @abstractmethod
-    def delete_by_doc_id(self, doc_id: str) -> int:
-        """Delete all chunks belonging to doc_id and return count removed."""
+    def delete_by_doc_id(self, doc_id: str, *, tenant_id: str) -> int:
+        """Delete all chunks belonging to doc_id within tenant_id and return count removed."""
 
     @abstractmethod
-    def get_by_doc_id(self, doc_id: str) -> list[RetrievedChunk]:
-        """Fetch all chunks for a document ordered by chunk_index."""
+    def get_by_doc_id(self, doc_id: str, *, tenant_id: str, role: str) -> list[RetrievedChunk]:
+        """Fetch chunks for a document filtered natively by tenant_id and role."""
 
     async def aadd(self, chunks: list[VectorChunk]) -> None:
         await asyncio.to_thread(self.add, chunks)
@@ -57,20 +69,41 @@ class VectorStore(ABC):
     async def aquery(
         self,
         embedding: list[float],
+        *,
+        tenant_id: str,
+        role: str,
         top_k: int = 5,
         doc_ids: list[str] | None = None,
     ) -> list[RetrievedChunk]:
-        return await asyncio.to_thread(self.query, embedding, top_k, doc_ids)
+        return await asyncio.to_thread(
+            self.query,
+            embedding,
+            tenant_id=tenant_id,
+            role=role,
+            top_k=top_k,
+            doc_ids=doc_ids,
+        )
 
-    async def adelete_by_doc_id(self, doc_id: str) -> int:
-        return await asyncio.to_thread(self.delete_by_doc_id, doc_id)
+    async def adelete_by_doc_id(self, doc_id: str, *, tenant_id: str) -> int:
+        return await asyncio.to_thread(self.delete_by_doc_id, doc_id, tenant_id=tenant_id)
 
-    async def aget_by_doc_id(self, doc_id: str) -> list[RetrievedChunk]:
-        return await asyncio.to_thread(self.get_by_doc_id, doc_id)
+    async def aget_by_doc_id(
+        self,
+        doc_id: str,
+        *,
+        tenant_id: str,
+        role: str,
+    ) -> list[RetrievedChunk]:
+        return await asyncio.to_thread(
+            self.get_by_doc_id,
+            doc_id,
+            tenant_id=tenant_id,
+            role=role,
+        )
 
 
 class ChromaVectorStore(VectorStore):
-    """Persistent ChromaDB vector store using cosine similarity."""
+    """Persistent ChromaDB vector store using cosine similarity and native metadata where-filters."""
 
     def __init__(self, persist_dir: Path, collection_name: str = "docmind_chunks") -> None:
         import chromadb
@@ -89,6 +122,9 @@ class ChromaVectorStore(VectorStore):
     def add(self, chunks: list[VectorChunk]) -> None:
         if not chunks:
             return
+        for chunk in chunks:
+            if not chunk.metadata.get("tenant_id"):
+                raise ValueError("Refusing to index chunk without tenant_id metadata.")
         self._collection.upsert(
             ids=[c.chunk_id for c in chunks],
             documents=[c.text for c in chunks],
@@ -99,17 +135,29 @@ class ChromaVectorStore(VectorStore):
     def query(
         self,
         embedding: list[float],
+        *,
+        tenant_id: str,
+        role: str,
         top_k: int = 5,
         doc_ids: list[str] | None = None,
     ) -> list[RetrievedChunk]:
+        _validate_scope(tenant_id, role)
         total = self._collection.count()
         if total == 0:
             return []
 
-        where: dict[str, Any] | None = None
+        conditions: list[dict[str, Any]] = [
+            {"tenant_id": {"$eq": tenant_id}},
+            {f"role_{role}": {"$eq": True}},
+        ]
         if doc_ids:
-            where = {"doc_id": doc_ids[0]} if len(doc_ids) == 1 else {"doc_id": {"$in": doc_ids}}
+            conditions.append(
+                {"doc_id": {"$eq": doc_ids[0]}}
+                if len(doc_ids) == 1
+                else {"doc_id": {"$in": doc_ids}}
+            )
 
+        where: dict[str, Any] = {"$and": conditions}
         results = self._collection.query(
             query_embeddings=[embedding],
             n_results=min(top_k, total),
@@ -124,7 +172,6 @@ class ChromaVectorStore(VectorStore):
 
         chunks: list[RetrievedChunk] = []
         for cid, text, meta, dist in zip(ids, docs, metadatas, distances):
-            # Chroma cosine distance = 1 - cosine_similarity
             score = max(0.0, min(1.0, 1.0 - float(dist)))
             chunks.append(
                 RetrievedChunk(
@@ -137,19 +184,26 @@ class ChromaVectorStore(VectorStore):
         chunks.sort(key=lambda c: c.score, reverse=True)
         return chunks
 
-    def delete_by_doc_id(self, doc_id: str) -> int:
-        existing = self._collection.get(where={"doc_id": doc_id}, include=[])
+    def delete_by_doc_id(self, doc_id: str, *, tenant_id: str) -> int:
+        _validate_scope(tenant_id)
+        where = {"$and": [{"doc_id": {"$eq": doc_id}}, {"tenant_id": {"$eq": tenant_id}}]}
+        existing = self._collection.get(where=where, include=[])
         ids = existing.get("ids") or []
         if not ids:
             return 0
         self._collection.delete(ids=ids)
         return len(ids)
 
-    def get_by_doc_id(self, doc_id: str) -> list[RetrievedChunk]:
-        existing = self._collection.get(
-            where={"doc_id": doc_id},
-            include=["documents", "metadatas"],
-        )
+    def get_by_doc_id(self, doc_id: str, *, tenant_id: str, role: str) -> list[RetrievedChunk]:
+        _validate_scope(tenant_id, role)
+        where = {
+            "$and": [
+                {"doc_id": {"$eq": doc_id}},
+                {"tenant_id": {"$eq": tenant_id}},
+                {f"role_{role}": {"$eq": True}},
+            ]
+        }
+        existing = self._collection.get(where=where, include=["documents", "metadatas"])
         ids = existing.get("ids") or []
         docs = existing.get("documents") or []
         metadatas = existing.get("metadatas") or []

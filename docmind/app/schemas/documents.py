@@ -5,6 +5,8 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
+from app.schemas.auth import Role
+
 
 class DocumentInfo(BaseModel):
     """Metadata describing an ingested document."""
@@ -16,6 +18,9 @@ class DocumentInfo(BaseModel):
     chunk_count: int
     page_count: int
     uploaded_at: datetime
+    tenant_id: str = ""
+    allowed_roles: list[Role] = Field(default_factory=list)
+    uploaded_by: str = ""
 
 
 class UploadItemResult(BaseModel):
@@ -25,6 +30,8 @@ class UploadItemResult(BaseModel):
     filename: str
     chunk_count: int
     status: Literal["ingested", "duplicate"]
+    tenant_id: str = ""
+    allowed_roles: list[Role] = Field(default_factory=list)
     message: str = ""
 
 

@@ -13,8 +13,10 @@ import pytest
 
 # Ensure module-level app import in app.main succeeds during test collection
 os.environ.setdefault("GEMINI_API_KEY", "test-key-for-pytest")
+os.environ.setdefault("JWT_SECRET", "test-jwt-secret-key-at-least-32-bytes-long")
 
 from app.core.config import Settings  # noqa: E402
+from app.schemas.auth import VALID_ROLES  # noqa: E402
 from app.services.embeddings import EmbeddingProvider  # noqa: E402
 from app.services.llm import LLMMessage, LLMProvider, LLMResponse  # noqa: E402
 from app.services.tools.base import ToolDeclaration  # noqa: E402
@@ -53,7 +55,7 @@ class FakeEmbeddingProvider(EmbeddingProvider):
 
 
 class InMemoryVectorStore(VectorStore):
-    """Pure-Python cosine similarity vector store for deterministic integration tests."""
+    """Pure-Python cosine similarity vector store enforcing pre-top_k tenant & role filters."""
 
     def __init__(self) -> None:
         self._chunks: dict[str, VectorChunk] = {}
@@ -62,14 +64,29 @@ class InMemoryVectorStore(VectorStore):
         for chunk in chunks:
             self._chunks[chunk.chunk_id] = chunk
 
+    def add_untagged_raw(self, chunk: VectorChunk) -> None:
+        """Test helper simulating legacy untagged chunks in the store."""
+        self._chunks[chunk.chunk_id] = chunk
+
+    @staticmethod
+    def _matches_acl(meta: dict[str, Any], tenant_id: str, role: str) -> bool:
+        if not tenant_id or role not in VALID_ROLES:
+            return False
+        return meta.get("tenant_id") == tenant_id and meta.get(f"role_{role}") is True
+
     def query(
         self,
         embedding: list[float],
+        *,
+        tenant_id: str,
+        role: str,
         top_k: int = 5,
         doc_ids: list[str] | None = None,
     ) -> list[RetrievedChunk]:
         scored: list[RetrievedChunk] = []
         for chunk in self._chunks.values():
+            if not self._matches_acl(chunk.metadata, tenant_id, role):
+                continue
             if doc_ids and chunk.metadata.get("doc_id") not in doc_ids:
                 continue
             score = sum(a * b for a, b in zip(embedding, chunk.embedding))
@@ -84,13 +101,17 @@ class InMemoryVectorStore(VectorStore):
         scored.sort(key=lambda c: c.score, reverse=True)
         return scored[:top_k]
 
-    def delete_by_doc_id(self, doc_id: str) -> int:
-        to_delete = [cid for cid, c in self._chunks.items() if c.metadata.get("doc_id") == doc_id]
+    def delete_by_doc_id(self, doc_id: str, *, tenant_id: str) -> int:
+        to_delete = [
+            cid
+            for cid, c in self._chunks.items()
+            if c.metadata.get("doc_id") == doc_id and c.metadata.get("tenant_id") == tenant_id
+        ]
         for cid in to_delete:
             del self._chunks[cid]
         return len(to_delete)
 
-    def get_by_doc_id(self, doc_id: str) -> list[RetrievedChunk]:
+    def get_by_doc_id(self, doc_id: str, *, tenant_id: str, role: str) -> list[RetrievedChunk]:
         items = [
             RetrievedChunk(
                 chunk_id=c.chunk_id,
@@ -99,7 +120,7 @@ class InMemoryVectorStore(VectorStore):
                 metadata=dict(c.metadata),
             )
             for c in self._chunks.values()
-            if c.metadata.get("doc_id") == doc_id
+            if c.metadata.get("doc_id") == doc_id and self._matches_acl(c.metadata, tenant_id, role)
         ]
         items.sort(key=lambda c: int(c.metadata.get("chunk_index", 0)))
         return items
@@ -126,7 +147,7 @@ class FakeLLMProvider(LLMProvider):
     ) -> str:
         self.recorded_generate_calls.append(
             {
-                "messages": messages,
+                "messages": list(messages),
                 "system_prompt": system_prompt,
                 "temperature": temperature,
             }
@@ -169,12 +190,21 @@ def test_settings(tmp_path: Path) -> Settings:
     """Isolated settings rooted in pytest tmp_path."""
     return Settings(
         gemini_api_key="test-key-for-pytest",
+        jwt_secret="test-jwt-secret-key-at-least-32-bytes-long",
         upload_dir=tmp_path / "uploads",
         chroma_persist_dir=tmp_path / "chroma",
         rag_score_threshold=0.05,
         rate_limit_requests=100,
         rate_limit_window_seconds=60,
     )
+
+
+async def login_as(client, username: str, password: str) -> dict[str, str]:
+    """Authenticate test client and return Authorization header dict."""
+    res = await client.post("/auth/login", json={"username": username, "password": password})
+    assert res.status_code == 200, res.text
+    token = res.json()["access_token"]
+    return {"Authorization": f"Bearer {token}"}
 
 
 def make_sample_pdf(path: Path, pages: list[str]) -> Path:

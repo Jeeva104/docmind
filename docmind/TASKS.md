@@ -56,3 +56,12 @@
 ## Phase 7: Documentation & End-to-End Verification
 - [x] Write `README.md` (overview, Mermaid architecture diagram, setup, curl examples, design tradeoffs, limitations, future improvements)
 - [x] Verify live server (`/health`, `/docs`, UI upload/toggle/delete via headless Chromium Playwright), `pytest`, and `eval_rag.py`
+
+## Phase 8: Permission-Aware Multi-Tenant RAG & Leakage Suite
+- [x] JWT authentication (`HS256`, bcrypt, expiry, JTI revocation, `JWT_SECRET` in `.env`) + 2 seeded demo tenants (`acme`, `globex`) x 3 roles (`admin`, `manager`, `employee`)
+- [x] Native ChromaDB pre-`top_k` `where` ACL filtering (`tenant_id` + `role_<role>`), deny-by-default on untagged legacy chunks, backup script (`scripts/migrate_chroma.py`)
+- [x] Tenant/role isolation across document listing/deletion/dedupe, RAG/streaming, session memory, all agent tools (`ToolContext`), and tenant-admin-only audit log (`GET /audit/logs`)
+- [x] Frontend login, logout, tenant/role badges, role-tag checkboxes, admin audit log modal, and 401/403 handling
+- [x] Leakage test suite (`tests/test_leakage.py`: 9/9 passed)
+- [x] Re-run `pytest -v` (45/45 passed), `eval_rag.py` (5/5 100%), `verify_ui.py` (PASS), and `verify_api.py` (18/18 PASS)
+- [ ] Re-run Docker build & `scripts/verify_docker.py` on the multi-tenant image (BLOCKED: Docker Desktop daemon is stopped)

@@ -1,22 +1,24 @@
-"""Map-reduce document summarization tool."""
+"""Permission-aware map-reduce document summarization tool."""
 
 import asyncio
 from pathlib import Path
 from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from app.prompts import load_prompt
 from app.services.document_registry import DocumentRegistry
 from app.services.llm import LLMMessage, LLMProvider
-from app.services.tools.base import BaseTool
+from app.services.tools.base import BaseTool, ToolContext
 from app.services.vectorstore import RetrievedChunk, VectorStore
 
 _MAP_BATCH_MAX_CHARS = 4500
 
 
 class SummarizeDocumentArgs(BaseModel):
-    """Arguments for summarize_document."""
+    """Arguments for summarize_document (tenant/role cannot be supplied by caller)."""
+
+    model_config = ConfigDict(extra="forbid")
 
     doc_id: str = Field(..., min_length=1, description="The UUID of the document to summarize.")
 
@@ -46,7 +48,7 @@ def _group_chunks_into_batches(
 
 
 class SummarizeDocumentTool(BaseTool):
-    """Summarizes an entire indexed document using a map-reduce LLM pipeline."""
+    """Summarizes an indexed document accessible to the caller's verified tenant_id and role."""
 
     name = "summarize_document"
     description = (
@@ -67,14 +69,32 @@ class SummarizeDocumentTool(BaseTool):
         self._llm = llm_provider
         self._prompts_dir = prompts_dir
 
-    async def run(self, args: SummarizeDocumentArgs) -> dict[str, Any]:
-        doc = self._registry.get(args.doc_id)
+    async def run(
+        self,
+        args: SummarizeDocumentArgs,
+        context: ToolContext | None = None,
+    ) -> dict[str, Any]:
+        if context is None:
+            raise ValueError("Authenticated context is required for summarize_document.")
+
+        doc = self._registry.get_for_user(
+            args.doc_id,
+            context.user.tenant_id,
+            context.user.role,
+        )
         if doc is None:
             raise ValueError(f"Document '{args.doc_id}' was not found.")
 
-        chunks = await self._vector_store.aget_by_doc_id(args.doc_id)
+        chunks = await self._vector_store.aget_by_doc_id(
+            args.doc_id,
+            tenant_id=context.user.tenant_id,
+            role=context.user.role,
+        )
         if not chunks:
-            raise ValueError(f"Document '{args.doc_id}' has no indexed chunks.")
+            raise ValueError(f"Document '{args.doc_id}' has no accessible chunks.")
+
+        context.retrieved_doc_ids.append(doc.doc_id)
+        context.retrieved_chunk_ids.extend(c.chunk_id for c in chunks)
 
         batches = _group_chunks_into_batches(chunks)
         map_prompt = load_prompt(self._prompts_dir, "summarize_map.v1.md")

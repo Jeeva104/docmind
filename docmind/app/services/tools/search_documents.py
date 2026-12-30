@@ -1,15 +1,17 @@
-"""Tool for semantic search over uploaded documents using the RAG retriever."""
+"""Tool for permission-aware semantic search over uploaded documents."""
 
 from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from app.services.rag import RAGService
-from app.services.tools.base import BaseTool
+from app.services.tools.base import BaseTool, ToolContext
 
 
 class SearchDocumentsArgs(BaseModel):
-    """Arguments for search_documents."""
+    """Arguments for search_documents (tenant/role cannot be supplied by caller)."""
+
+    model_config = ConfigDict(extra="forbid")
 
     query: str = Field(..., min_length=1, description="Natural language search query.")
     doc_ids: list[str] | None = Field(
@@ -25,7 +27,7 @@ class SearchDocumentsArgs(BaseModel):
 
 
 class SearchDocumentsTool(BaseTool):
-    """Searches indexed documents and returns relevant chunks with citations."""
+    """Searches indexed documents filtered strictly by the caller's verified tenant_id and role."""
 
     name = "search_documents"
     description = (
@@ -37,12 +39,25 @@ class SearchDocumentsTool(BaseTool):
     def __init__(self, rag_service: RAGService) -> None:
         self._rag = rag_service
 
-    async def run(self, args: SearchDocumentsArgs) -> dict[str, Any]:
+    async def run(
+        self,
+        args: SearchDocumentsArgs,
+        context: ToolContext | None = None,
+    ) -> dict[str, Any]:
+        if context is None:
+            raise ValueError("Authenticated context is required for search_documents.")
         chunks = await self._rag.retrieve(
             query=args.query,
+            user=context.user,
             doc_ids=args.doc_ids,
             top_k=args.top_k,
         )
+        for chunk in chunks:
+            doc_id = chunk.metadata.get("doc_id")
+            if doc_id:
+                context.retrieved_doc_ids.append(str(doc_id))
+            context.retrieved_chunk_ids.append(chunk.chunk_id)
+
         return {
             "query": args.query,
             "match_count": len(chunks),

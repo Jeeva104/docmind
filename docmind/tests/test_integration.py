@@ -1,4 +1,4 @@
-"""End-to-end API integration tests with mocked LLM and deterministic embeddings."""
+"""End-to-end API integration tests with JWT auth, mocked LLM, and deterministic embeddings."""
 
 from pathlib import Path
 
@@ -6,11 +6,14 @@ from httpx import ASGITransport, AsyncClient
 import pytest
 
 from app.main import create_app
+from app.schemas.auth import AuthenticatedUser
 from app.services.llm import LLMResponse, ToolCallRequest
+from app.services.tools.base import ToolContext
 from tests.conftest import (
     FakeEmbeddingProvider,
     FakeLLMProvider,
     InMemoryVectorStore,
+    login_as,
     make_sample_pdf,
 )
 
@@ -28,7 +31,7 @@ async def test_upload_rag_query_citations_and_delete(test_settings, tmp_path: Pa
     fake_llm = FakeLLMProvider(
         generate_responses=[
             "Total revenue was 250000 dollars [annual_report.pdf, p. 1].",
-            "annual_report.pdf system limitations",  # query rewrite for turn 2
+            "annual_report.pdf system limitations",
             "Latency increases for scanned images without OCR [annual_report.pdf, p. 2].",
         ]
     )
@@ -42,6 +45,8 @@ async def test_upload_rag_query_citations_and_delete(test_settings, tmp_path: Pa
 
     async with app.router.lifespan_context(app):
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            headers = await login_as(client, "acme-admin", "AcmeAdmin!2026")
+
             # 1. Health check
             health = await client.get("/health")
             assert health.status_code == 200
@@ -51,31 +56,35 @@ async def test_upload_rag_query_citations_and_delete(test_settings, tmp_path: Pa
             with pdf_path.open("rb") as f:
                 upload_res = await client.post(
                     "/documents/upload",
+                    headers=headers,
                     files=[("files", ("annual_report.pdf", f, "application/pdf"))],
                 )
             assert upload_res.status_code == 200
             uploaded = upload_res.json()["documents"][0]
             assert uploaded["status"] == "ingested"
+            assert uploaded["tenant_id"] == "acme"
             assert uploaded["chunk_count"] >= 2
             doc_id = uploaded["doc_id"]
 
-            # 3. Duplicate upload is deduplicated
+            # 3. Duplicate upload is deduplicated within same tenant
             with pdf_path.open("rb") as f:
                 dup_res = await client.post(
                     "/documents/upload",
+                    headers=headers,
                     files=[("files", ("annual_report.pdf", f, "application/pdf"))],
                 )
             assert dup_res.status_code == 200
             assert dup_res.json()["documents"][0]["status"] == "duplicate"
 
             # 4. List documents
-            list_res = await client.get("/documents")
+            list_res = await client.get("/documents", headers=headers)
             assert list_res.status_code == 200
             assert list_res.json()["total"] == 1
 
             # 5. RAG query returns grounded answer + sources
             chat_res = await client.post(
                 "/chat",
+                headers=headers,
                 json={"question": "What was the total revenue?", "top_k": 3},
             )
             assert chat_res.status_code == 200
@@ -88,6 +97,7 @@ async def test_upload_rag_query_citations_and_delete(test_settings, tmp_path: Pa
             # 6. Follow-up query triggers query rewriting using session memory
             followup_res = await client.post(
                 "/chat",
+                headers=headers,
                 json={"question": "What about its limitations?", "session_id": session_id},
             )
             assert followup_res.status_code == 200
@@ -96,6 +106,7 @@ async def test_upload_rag_query_citations_and_delete(test_settings, tmp_path: Pa
             # 7. Streaming SSE endpoint
             stream_res = await client.post(
                 "/chat/stream",
+                headers=headers,
                 json={"question": "What was total revenue?"},
             )
             assert stream_res.status_code == 200
@@ -104,14 +115,18 @@ async def test_upload_rag_query_citations_and_delete(test_settings, tmp_path: Pa
             assert "event: done" in stream_res.text
 
             # 8. Delete removes file and vectors
-            del_res = await client.delete(f"/documents/{doc_id}")
+            del_res = await client.delete(f"/documents/{doc_id}", headers=headers)
             assert del_res.status_code == 200
             assert del_res.json()["deleted"] is True
             assert del_res.json()["chunks_removed"] >= 2
-            assert vector_store.get_by_doc_id(doc_id) == []
+            assert vector_store.get_by_doc_id(doc_id, tenant_id="acme", role="admin") == []
 
             # Subsequent query has no vectors left
-            empty_chat = await client.post("/chat", json={"question": "What was the total revenue?"})
+            empty_chat = await client.post(
+                "/chat",
+                headers=headers,
+                json={"question": "What was the total revenue?"},
+            )
             assert empty_chat.status_code == 200
             assert empty_chat.json()["sources"] == []
             assert "could not find" in empty_chat.json()["answer"].lower()
@@ -162,12 +177,18 @@ async def test_agent_executes_multiple_tools_and_terminates(test_settings, tmp_p
 
     async with app.router.lifespan_context(app):
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            headers = await login_as(client, "acme-manager", "AcmeManager!2026")
             with doc_path.open("rb") as f:
-                up = await client.post("/documents/upload", files=[("files", ("q4.txt", f, "text/plain"))])
+                up = await client.post(
+                    "/documents/upload",
+                    headers=headers,
+                    files=[("files", ("q4.txt", f, "text/plain"))],
+                )
             assert up.status_code == 200
 
             res = await client.post(
                 "/agent/chat",
+                headers=headers,
                 json={"message": "What is 18% of the total mentioned in the report, and what's today's date?"},
             )
             assert res.status_code == 200
@@ -203,12 +224,20 @@ async def test_summarize_document_tool_map_reduce(test_settings, tmp_path: Path)
 
     async with app.router.lifespan_context(app):
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            headers = await login_as(client, "acme-admin", "AcmeAdmin!2026")
             with doc_path.open("rb") as f:
-                up = await client.post("/documents/upload", files=[("files", ("policy.md", f, "text/markdown"))])
+                up = await client.post(
+                    "/documents/upload",
+                    headers=headers,
+                    files=[("files", ("policy.md", f, "text/markdown"))],
+                )
             doc_id = up.json()["documents"][0]["doc_id"]
 
             registry = app.state.services.tool_registry
-            summary_res = await registry.execute("summarize_document", {"doc_id": doc_id})
+            ctx = ToolContext(
+                user=AuthenticatedUser(username="acme-admin", tenant_id="acme", role="admin")
+            )
+            summary_res = await registry.execute("summarize_document", {"doc_id": doc_id}, context=ctx)
             assert summary_res.success is True
             assert "Remote work allowed" in summary_res.output["summary"]
 
@@ -226,9 +255,10 @@ async def test_rate_limit_enforced_on_chat_endpoint(test_settings):
 
     async with app.router.lifespan_context(app):
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-            r1 = await client.post("/chat", json={"question": "Hello?"})
-            r2 = await client.post("/chat", json={"question": "Hello again?"})
-            r3 = await client.post("/chat", json={"question": "Blocked?"})
+            headers = await login_as(client, "acme-employee", "AcmeEmployee!2026")
+            r1 = await client.post("/chat", headers=headers, json={"question": "Hello?"})
+            r2 = await client.post("/chat", headers=headers, json={"question": "Hello again?"})
+            r3 = await client.post("/chat", headers=headers, json={"question": "Blocked?"})
             assert r1.status_code == 200
             assert r2.status_code == 200
             assert r3.status_code == 429
@@ -260,9 +290,11 @@ async def test_chroma_vectorstore_real_persistence_and_deletion(test_settings, t
 
     async with app.router.lifespan_context(app):
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            headers = await login_as(client, "acme-admin", "AcmeAdmin!2026")
             with docx_path.open("rb") as f:
                 up = await client.post(
                     "/documents/upload",
+                    headers=headers,
                     files=[
                         (
                             "files",
@@ -277,13 +309,16 @@ async def test_chroma_vectorstore_real_persistence_and_deletion(test_settings, t
             assert up.status_code == 200
             doc_id = up.json()["documents"][0]["doc_id"]
 
-            chat = await client.post("/chat", json={"question": "Where does DocMind store embeddings?", "doc_ids": [doc_id]})
+            chat = await client.post(
+                "/chat",
+                headers=headers,
+                json={"question": "Where does DocMind store embeddings?", "doc_ids": [doc_id]},
+            )
             assert chat.status_code == 200
             assert len(chat.json()["sources"]) == 1
             assert chat.json()["sources"][0]["filename"] == "specs.docx"
 
-            del_res = await client.delete(f"/documents/{doc_id}")
+            del_res = await client.delete(f"/documents/{doc_id}", headers=headers)
             assert del_res.status_code == 200
             assert del_res.json()["chunks_removed"] >= 1
-            assert store.get_by_doc_id(doc_id) == []
-
+            assert store.get_by_doc_id(doc_id, tenant_id="acme", role="admin") == []

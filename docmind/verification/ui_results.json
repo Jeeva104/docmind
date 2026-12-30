@@ -1,21 +1,8 @@
 {
   "page_errors": [],
-  "unexpected_console_errors": [
-    "Failed to load resource: the server responded with a status of 429 (Too Many Requests)",
-    "Failed to load resource: the server responded with a status of 429 (Too Many Requests)"
-  ],
+  "unexpected_console_errors": [],
   "failed_requests": [],
-  "unexpected_http_errors": [
-    {
-      "url": "http://127.0.0.1:8000/chat/stream",
-      "status": 429
-    },
-    {
-      "url": "http://127.0.0.1:8000/agent/chat",
-      "status": 429
-    }
-  ],
-  "llm_blocked": false,
+  "unexpected_http_errors": [],
   "desktop_overflow": {
     "scrollWidth": 1280,
     "innerWidth": 1280
@@ -24,12 +11,14 @@
     "scrollWidth": 390,
     "innerWidth": 390
   },
-  "rag_status": "FAIL",
-  "agent_status": "FAIL",
-  "rag_answer_preview": "Error: Rate limit exceeded (30 requests per 60s). Retry in 40s.",
-  "rag_sources_rendered": false,
-  "agent_answer_preview": "Error: Rate limit exceeded (30 requests per 60s). Retry in 40s.",
-  "agent_trace_rendered": false,
+  "rag_status": "PASS",
+  "agent_status": "PASS",
+  "audit_rows_rendered": 10,
+  "expired_token_handled": true,
+  "rag_answer_preview": "The total annual revenue across all enterprise subscriptions was $2,450,000 [sample_report.pdf, p. 1].",
+  "rag_sources_rendered": true,
+  "agent_answer_preview": "Based on the report (`sample_report.pdf`, p. 1), the total annual revenue is $2,450,000. \n\n- **18% of this total:** $441,000\n- **Today's date (UTC):** Wednesday, December 30, 2026",
+  "agent_trace_rendered": true,
   "screenshots": [
     "verification/screenshots/desktop-rag.png",
     "verification/screenshots/desktop-agent.png",

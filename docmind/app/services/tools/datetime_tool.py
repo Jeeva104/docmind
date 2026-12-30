@@ -6,7 +6,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import BaseModel, Field
 
-from app.services.tools.base import BaseTool
+from app.services.tools.base import BaseTool, ToolContext
 
 
 class DateTimeArgs(BaseModel):
@@ -25,7 +25,7 @@ class DateTimeTool(BaseTool):
     description = "Get the current date, time, and day of the week in UTC or a specified IANA timezone."
     args_schema = DateTimeArgs
 
-    async def run(self, args: DateTimeArgs) -> dict[str, Any]:
+    async def run(self, args: DateTimeArgs, context: ToolContext | None = None) -> dict[str, Any]:
         tz_name = (args.timezone or "UTC").strip()
         try:
             tz = timezone.utc if tz_name.upper() == "UTC" else ZoneInfo(tz_name)

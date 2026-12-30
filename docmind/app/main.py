@@ -13,13 +13,15 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from app.api.deps import ServiceContainer
-from app.api.routes import chat, documents, health
+from app.api.routes import audit, auth, chat, documents, health
 from app.core.config import Settings, get_settings
 from app.core.exceptions import DocMindError
 from app.core.logging import request_id_ctx, setup_logging
 from app.core.rate_limit import InMemoryRateLimiter
 from app.schemas.common import ErrorResponse
 from app.services.agent import AgentService
+from app.services.audit import AuditService
+from app.services.auth import AuthService
 from app.services.document_registry import DocumentRegistry
 from app.services.embeddings import EmbeddingProvider, SentenceTransformerEmbeddingProvider
 from app.services.ingestion import IngestionService
@@ -93,14 +95,16 @@ def create_app(
         session_memory = memory or InMemorySessionStore(
             max_turns=active_settings.memory_max_turns
         )
-        doc_registry = DocumentRegistry(
-            registry_path=active_settings.upload_dir.parent / "documents.json"
-        )
+        data_root = active_settings.upload_dir.parent
+        doc_registry = DocumentRegistry(registry_path=data_root / "documents.json")
+        auth_service = AuthService(settings=active_settings)
+        audit_service = AuditService(log_path=data_root / "audit_log.jsonl")
         ingestion = IngestionService(
             settings=active_settings,
             embedding_provider=emb,
             vector_store=store,
             registry=doc_registry,
+            audit_service=audit_service,
         )
         rag = RAGService(
             settings=active_settings,
@@ -108,6 +112,7 @@ def create_app(
             vector_store=store,
             llm_provider=llm,
             memory=session_memory,
+            audit_service=audit_service,
         )
         tools = _build_tool_registry(
             settings=active_settings,
@@ -121,6 +126,7 @@ def create_app(
             llm_provider=llm,
             tool_registry=tools,
             memory=session_memory,
+            audit_service=audit_service,
         )
         rate_limiter = InMemoryRateLimiter(
             max_requests=active_settings.rate_limit_requests,
@@ -133,6 +139,8 @@ def create_app(
             vector_store=store,
             llm_provider=llm,
             memory=session_memory,
+            auth_service=auth_service,
+            audit_service=audit_service,
             ingestion_service=ingestion,
             rag_service=rag,
             tool_registry=tools,
@@ -146,7 +154,7 @@ def create_app(
     fastapi_app = FastAPI(
         title=active_settings.app_name,
         version=active_settings.app_version,
-        description="Production RAG Document Q&A Chatbot with Tool-Calling Agent",
+        description="Permission-Aware Multi-Tenant RAG Document Q&A Chatbot with Tool-Calling Agent",
         lifespan=lifespan,
     )
 
@@ -227,8 +235,10 @@ def create_app(
         )
 
     fastapi_app.include_router(health.router)
+    fastapi_app.include_router(auth.router)
     fastapi_app.include_router(documents.router)
     fastapi_app.include_router(chat.router)
+    fastapi_app.include_router(audit.router)
 
     if STATIC_DIR.exists():
         fastapi_app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")

@@ -7,7 +7,7 @@ from typing import Any, Callable
 
 from pydantic import BaseModel, Field
 
-from app.services.tools.base import BaseTool
+from app.services.tools.base import BaseTool, ToolContext
 
 _MAX_EXPRESSION_LENGTH = 500
 _MAX_AST_DEPTH = 30
@@ -140,7 +140,7 @@ class CalculatorTool(BaseTool):
     )
     args_schema = CalculatorArgs
 
-    async def run(self, args: CalculatorArgs) -> dict[str, Any]:
+    async def run(self, args: CalculatorArgs, context: ToolContext | None = None) -> dict[str, Any]:
         value = safe_evaluate_expression(args.expression)
         if isinstance(value, float) and value.is_integer() and abs(value) < 1e15:
             formatted: int | float = int(value)

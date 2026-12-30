@@ -91,7 +91,15 @@ def main() -> int:
                     chunk_id=f"eval:{c.chunk_index}",
                     text=c.text,
                     embedding=vec,
-                    metadata={"doc_id": "eval", "page": c.page, "chunk_index": c.chunk_index},
+                    metadata={
+                        "doc_id": "eval",
+                        "tenant_id": "eval",
+                        "role_admin": True,
+                        "role_manager": True,
+                        "role_employee": True,
+                        "page": c.page,
+                        "chunk_index": c.chunk_index,
+                    },
                 )
                 for c, vec in zip(chunks, vectors)
             ]
@@ -102,7 +110,7 @@ def main() -> int:
         print(f"\nEvaluating retrieval hit-rate@{top_k} across {len(EVAL_QA_PAIRS)} queries:\n")
         for idx, pair in enumerate(EVAL_QA_PAIRS, start=1):
             q_vec = embedder.embed_query(pair["question"])
-            retrieved = store.query(q_vec, top_k=top_k)
+            retrieved = store.query(q_vec, tenant_id="eval", role="admin", top_k=top_k)
             combined_text = " ".join(r.text.lower() for r in retrieved)
             matched_keywords = all(kw.lower() in combined_text for kw in pair["expected_keywords"])
             matched_page = any(r.metadata.get("page") == pair["expected_page"] for r in retrieved)

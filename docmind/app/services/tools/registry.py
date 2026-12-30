@@ -2,13 +2,14 @@
 
 import asyncio
 from dataclasses import dataclass
+import inspect
 import logging
 import time
 from typing import Any
 
 from pydantic import ValidationError as PydanticValidationError
 
-from app.services.tools.base import BaseTool, ToolDeclaration
+from app.services.tools.base import BaseTool, ToolContext, ToolDeclaration
 
 logger = logging.getLogger(__name__)
 
@@ -57,9 +58,11 @@ class ToolRegistry:
         self,
         name: str,
         raw_args: dict[str, Any] | None = None,
+        *,
+        context: ToolContext | None = None,
         timeout_seconds: float | None = None,
     ) -> ToolExecutionResult:
-        """Validate args, run tool with timeout, and always return a safe structured result."""
+        """Validate args, run tool with timeout and verified context, and return a safe result."""
         started = time.perf_counter()
         args_dict = raw_args if isinstance(raw_args, dict) else {}
         tool = self._tools.get(name)
@@ -87,8 +90,10 @@ class ToolRegistry:
             )
 
         timeout = timeout_seconds if timeout_seconds is not None else self._default_timeout
+        accepts_context = "context" in inspect.signature(tool.run).parameters
+        coro = tool.run(validated, context=context) if accepts_context else tool.run(validated)
         try:
-            output = await asyncio.wait_for(tool.run(validated), timeout=timeout)
+            output = await asyncio.wait_for(coro, timeout=timeout)
             latency = (time.perf_counter() - started) * 1000
             return ToolExecutionResult(
                 tool_name=name,
